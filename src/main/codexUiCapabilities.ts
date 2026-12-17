@@ -375,21 +375,80 @@ function rspackRequirementsMapperSupported(mapper:Node):boolean {
   return false
 }
 
+// Rspack may emit either (0, namespace.member)(value) or namespace.member(value).
+// The requirements query, rather than a minified export name, identifies the mapper.
+function serviceTierMember(call:Node,argument:string):Node|undefined {
+  if(call.type!=='CallExpression'||call.arguments.length!==1||call.arguments[0].name!==argument)return
+  const target=mapperCallee(call)??call.callee
+  if(property(target)&&target.object?.type==='Identifier')return target
+}
+
+function serviceTierBindings(source:string) {
+  const program=parse(source,{ecmaVersion:'latest',sourceType:'module'}) as Node
+  const functions=moduleFunctions(program)
+  const hook=one(functions.filter(fn=>['serviceTierAccess','isPending','authMethod','hostId'].every(term=>textOf(source,fn).includes(term))))
+  const query=one(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='ObjectPattern'&&
+    ['data','isPending'].every(key=>node.id.properties.some((item:Node)=>item.key?.name===key))))
+  const binding=(key:string):string=>{
+    const value=one<Node>(query.id.properties.filter((item:Node)=>item.key?.name===key)).value
+    if(value.type!=='Identifier')throw new Error('Rspack requirements query binding')
+    return value.name
+  }
+  const dataName=binding('data'),pendingName=binding('isPending')
+  const mapperCall=one(nodes(hook,node=>!!serviceTierMember(node,dataName)))
+  const member=serviceTierMember(mapperCall,dataName)!
+  const namespace=member.object.name,mapperModuleId=rspackRequireId(program,namespace)
+  if(!mapperModuleId)throw new Error('Rspack requirements mapper binding')
+  return {program,functions,hook,dataName,pendingName,mapperCall,namespace,exportName:property(member)!,mapperModuleId}
+}
+
 export function codexUiRspackServiceTierMapperModule(source:string):string|undefined {
-  try{
-    const program=parse(source,{ecmaVersion:'latest',sourceType:'module'}) as Node,functions=moduleFunctions(program),matches=new Set<string>()
-    for(const hook of functions){
-      const body=textOf(source,hook)
-      if(!['serviceTierAccess','isPending','amazonBedrock','personalAccessToken'].every(term=>body.includes(term)))continue
-      for(const call of nodes(hook,node=>node.type==='CallExpression'&&node.arguments?.length===1&&node.arguments[0]?.type==='Identifier')){
-        const callee=mapperCallee(call)
-        if(callee?.type!=='MemberExpression'||callee.property?.name!=='W6'||callee.object?.type!=='Identifier')continue
-        const id=rspackRequireId(program,callee.object.name)
-        if(id)matches.add(id)
-      }
-    }
-    return matches.size===1?[...matches][0]:undefined
-  }catch{return undefined}
+  if(!['serviceTierAccess','isPending','amazonBedrock','personalAccessToken'].every(term=>source.includes(term)))return
+  try{return serviceTierBindings(source).mapperModuleId}catch{return undefined}
+}
+
+function serviceTierAccountCheck(expression:Node,authPath:string):boolean {
+  const remaining=new Set(['chatgpt','personalAccessToken','amazonBedrock'])
+  function check(node:Node):boolean {
+    if(node.type==='LogicalExpression'&&node.operator==='||')return check(node.left)&&check(node.right)
+    if(node.type!=='BinaryExpression'||node.operator!=='===')return false
+    const [method,account]=typeof literal(node.left)==='string'?[literal(node.left),node.right]:[literal(node.right),node.left]
+    return typeof method==='string'&&remaining.delete(method)&&memberPath(account).join('.')===authPath
+  }
+  return check(expression)&&!remaining.size
+}
+
+// In newer clients React memoizes a module-level predicate by authMethod alone.
+// Verify its cache read and write, then extend the *alias* after the cache. A
+// cached API result must never carry over to a different host or identity.
+function verifyServiceTierAccountGate(gate:Node,identityName:string,hook:Node,functions:Node[]):void {
+  const authPath=identityName+'.authMethod'
+  if(serviceTierAccountCheck(gate.init,authPath))return
+  if(gate.init.type!=='Identifier')throw new Error('Rspack account gate contract')
+  const cachedName=gate.init.name
+  const memo=one(nodes(hook,node=>node.type==='ConditionalExpression'&&node.alternate?.type==='AssignmentExpression'&&node.alternate.left?.name===cachedName))
+  const assignments=memo.consequent.expressions
+  if(memo.consequent.type!=='SequenceExpression'||assignments.length!==3||
+    ![...assignments,memo.alternate].every(item=>item.type==='AssignmentExpression'&&item.operator==='='))throw new Error('Rspack account memo shape')
+  const [compute,saveMethod,saveResult]=assignments
+  const predicate=compute.right,method=predicate.arguments?.[0]?.name
+  const slot=(node:Node)=>{
+    if(node.type!=='MemberExpression'||!node.computed||node.object.type!=='Identifier'||!Number.isInteger(literal(node.property)))return
+    return node.object.name+'['+literal(node.property)+']'
+  }
+  const methodSlot=slot(saveMethod.left),resultSlot=slot(saveResult.left)
+  if(compute.left.name!==cachedName||predicate.type!=='CallExpression'||predicate.callee.type!=='Identifier'||predicate.arguments.length!==1||!method){
+    throw new Error('Rspack account predicate call')
+  }
+  if(memo.test.operator!=='!=='||memo.test.right.name!==method||saveMethod.right.name!==method||saveResult.right.name!==cachedName||
+    !methodSlot||methodSlot!==slot(memo.test.left)||!resultSlot||resultSlot!==slot(memo.alternate.right)||
+    saveMethod.left.object.name!==saveResult.left.object.name||methodSlot===resultSlot)throw new Error('Rspack account memo binding')
+  const auth=one(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id.name===method))
+  const helper=one(functions.filter(fn=>functionName(fn)===predicate.callee.name))
+  if(memberPath(auth.init).join('.')!==authPath||helper.params.length!==1||helper.params[0].type!=='Identifier'||
+    helper.body.body?.length!==1||helper.body.body[0].type!=='ReturnStatement'||!serviceTierAccountCheck(helper.body.body[0].argument,helper.params[0].name)){
+    throw new Error('Rspack account predicate contract')
+  }
 }
 
 export function codexUiRspackHasServiceTierConsumer(source:string,providerModuleId:string):boolean {
@@ -397,35 +456,34 @@ export function codexUiRspackHasServiceTierConsumer(source:string,providerModule
 }
 
 export function codexUiRspackServiceTierHookReplacements(source:string,importedModules:Readonly<Record<string,string>>):CodexUiReplacement[] {
-  const program=parse(source,{ecmaVersion:'latest',sourceType:'module'}) as Node,functions=moduleFunctions(program),text=(node:Node)=>textOf(source,node)
+  const {program,functions,hook,dataName,pendingName,mapperCall,namespace,exportName}=serviceTierBindings(source)
+  const text=(node:Node)=>textOf(source,node)
   const unique=<T>(values:readonly T[],role:string):T=>{if(values.length!==1)throw new Error(`Rspack ${role} role count ${values.length}`);return values[0]}
   const edit=(node:Node,after:string):CodexUiReplacement=>({begin:'',end:'',before:text(node),after,offset:node.start})
-  const hook=unique(functions.filter(fn=>['serviceTierAccess','isPending','amazonBedrock','personalAccessToken'].every(term=>text(fn).includes(term))),'service-tier hook')
-  const queries=nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='ObjectPattern'&&node.id.properties.some((item:Node)=>item.key?.name==='data')&&node.id.properties.some((item:Node)=>item.key?.name==='isPending'))
-  const query=unique(queries,'requirements query'),dataName=query.id.properties.find((item:Node)=>item.key?.name==='data')?.value?.name,pendingName=query.id.properties.find((item:Node)=>item.key?.name==='isPending')?.value?.name
-  if(!dataName||!pendingName)throw new Error('Rspack requirements query binding')
-  const mapperCalls=nodes(hook,node=>accessMapperCall(node,dataName)).filter(node=>mapperCallee(node)?.type==='MemberExpression')
-  const mapperCall=unique(mapperCalls,'requirements mapper call'),mapperCalleeNode=mapperCallee(mapperCall)!
-  if(mapperCalleeNode.property?.name!=='W6'||mapperCalleeNode.object?.type!=='Identifier')throw new Error('Rspack requirements mapper export')
-  const mapperModuleId=rspackRequireId(program,mapperCalleeNode.object.name),mapper=resolveRspackMapper(program,mapperCalleeNode.object.name,'W6',importedModules)
-  if(!mapperModuleId||!mapper||!rspackRequirementsMapperSupported(mapper))throw new Error('Rspack Fast/Ultra-Fast entitlement contract')
-  const gate=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='Identifier'&&node.init&&['chatgpt','personalAccessToken','amazonBedrock'].every(method=>nodes(node.init,(child:Node)=>child.type==='BinaryExpression'&&child.operator==='==='&&literal(child.right)===method).length>0)),'account gate')
-  const comparisons=nodes(gate.init,node=>node.type==='BinaryExpression'&&node.operator==='==='&&typeof literal(node.right)==='string'&&['chatgpt','personalAccessToken','amazonBedrock'].includes(literal(node.right) as string))
-  if(comparisons.length!==3)throw new Error('Rspack account gate contract')
-  const authPaths=comparisons.map(node=>memberPath(node.left).join('.'))
-  if(!authPaths[0]?.endsWith('.authMethod')||!authPaths.every(path=>path===authPaths[0]))throw new Error('Rspack account identity binding')
-  const identityName=authPaths[0].split('.')[0],hostRead=unique(nodes(hook,node=>node.type==='MemberExpression'&&property(node)==='hostId'&&node.object?.name===hook.params?.[0]?.name),'host scope')
+  const mapper=resolveRspackMapper(program,namespace,exportName,importedModules)
+  if(!mapper||!rspackRequirementsMapperSupported(mapper))throw new Error('Rspack Fast/Ultra-Fast entitlement contract')
+  const hostRead=unique(nodes(hook,node=>node.type==='MemberExpression'&&property(node)==='hostId'&&node.object?.name===hook.params?.[0]?.name),'host scope')
   const hostBinding=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='Identifier'&&node.init&&nodes(node.init,child=>child===hostRead).length===1),'host binding'),hostName=hostBinding.id.name
-  const identityRead=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='Identifier'&&node.init?.type==='CallExpression'&&node.init.arguments?.some((arg:Node)=>arg.type==='Identifier'&&arg.name===hostName)&&property(callTarget(node.init)??undefined)==='tn'),'account reader')
-  if(identityRead.id.name!==identityName)throw new Error('Rspack account identity scope')
-  const loading=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='Identifier'&&node.init?.type==='LogicalExpression'&&node.init.operator==='||'&&nodes(node.init,child=>child.type==='MemberExpression'&&property(child)==='isLoading'&&memberPath(child).join('.')===`${identityName}.isLoading`).length===1&&nodes(node.init,child=>child.type==='LogicalExpression'&&child.operator==='&&'&&child.left?.name===gate.id.name&&child.right?.name===pendingName).length===1),'requirements loading gate')
-  const access=unique(nodes(hook,node=>node.type==='ConditionalExpression'&&nodes(node,child=>child===mapperCall).length===1&&literal(node.alternate)===null),'access result'),test=access.test
-  const hasIdentity=nodes(test,node=>node.type==='Identifier'&&node.name===gate.id.name).length>0,hasLoading=nodes(test,node=>node.type==='Identifier'&&node.name===loading.id.name).length>0,hasDataCheck=nodes(test,node=>node.type==='BinaryExpression'&&['!=','!=='].includes(node.operator)&&((node.left?.name===dataName&&literal(node.right)===null)||(node.right?.name===dataName&&literal(node.left)===null))).length===1
-  if(!hasIdentity||!hasLoading||!hasDataCheck)throw new Error('Rspack access gate contract')
+  const identityRead=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='Identifier'&&node.init&&!!serviceTierMember(node.init,hostName)),'account reader')
+  const identityName=identityRead.id.name
+  const loading=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id?.type==='Identifier'&&node.init?.type==='LogicalExpression'&&node.init.operator==='||'&&
+    nodes(node.init.left,child=>property(child)==='isLoading'&&memberPath(child).join('.')===identityName+'.isLoading').length===1&&
+    node.init.right.operator==='&&'&&node.init.right.right?.name===pendingName),'requirements loading gate')
+  const pendingGate=loading.init.right
+  const gate=unique(nodes(hook,node=>node.type==='VariableDeclarator'&&node.id.type==='Identifier'&&node.id.name===pendingGate.left?.name&&node.init),'account gate')
+  verifyServiceTierAccountGate(gate,identityName,hook,functions)
+  const access=unique(nodes(hook,node=>node.type==='ConditionalExpression'&&node.consequent===mapperCall&&literal(node.alternate)===null),'access result')
+  const test=access.test,dataCheck=test.right
+  if(test.operator!=='&&'||test.left.operator!=='&&'||test.left.left.name!==gate.id.name||test.left.right.operator!=='!'||
+    test.left.right.argument.name!==loading.id.name||!['!=','!=='].includes(dataCheck.operator)||
+    !((dataCheck.left.name===dataName&&literal(dataCheck.right)===null)||(dataCheck.right.name===dataName&&literal(dataCheck.left)===null)))throw new Error('Rspack access gate contract')
   const localApi=`${hostName}===\`local\`&&(${identityName}?.authMethod===\`apikey\`||${identityName}?.authMethod===null&&${identityName}?.requiresAuth===!1)`
-  const pendingGate=unique(nodes(loading.init,node=>node.type==='LogicalExpression'&&node.operator==='&&'&&node.left?.name===gate.id.name&&node.right?.name===pendingName),'pending query gate')
+  // The second React cache keys access by eligibility, loading and query data.
+  // A distinct truthy key keeps local fallback results separate from native true
+  // when switching identities with the same empty, settled requirements query.
+  const localEligibility=gate.init.type==='Identifier'?`(${localApi})&&"local-api"`:`(${localApi})`
   return [
-    edit(gate.init,`(${text(gate.init)})||(${localApi})`),
+    edit(gate.init,`(${text(gate.init)})||(${localEligibility})`),
     edit(pendingGate,`${gate.id.name}&&!(${localApi})&&${pendingName}`),
     edit(test,`${gate.id.name}&&!${loading.id.name}&&(${dataName}!=null||${localApi})`),
     edit(mapperCall.arguments[0],`${dataName}??{requirements:{featureRequirements:{fast_mode:!0,ultrafast_mode:!1}},supportsIndependentSpeedModes:!1}`)
@@ -683,6 +741,40 @@ export function codexUiRspackUltraCatalogueReplacements(source:string):CodexUiRe
   const availability=one(nodes(catalogue,node=>node.type==='VariableDeclarator'&&node.init?.type==='LogicalExpression'&&node.init.operator==='&&'&&node.init.left?.name===include&&text(node.init.right).includes('supportedReasoningEfforts')&&text(node.init.right).includes('ultra')))
   const filtered=one(nodes(catalogue,node=>node.type==='ConditionalExpression'&&property(node.consequent)==='supportedReasoningEfforts'&&text(node.alternate).includes('supportedReasoningEfforts.filter')&&text(node.alternate).includes('ultra')))
   return [rspackEdit(source,availability.init,text(availability.init.right)),rspackEdit(source,filtered,text(filtered.consequent))]
+}
+
+/** The model/list selector can now opt individual callers out of Ultra. Match
+ * its own flag read, not the same setting in delegation or other preferences. */
+export function codexUiRspackUltraSelection(modules:readonly CodexUiRspackModule[]):CodexUiReplacement|undefined {
+  const queries=modules.filter(({source})=>source.includes('model/list')&&source.includes('includeUltraReasoningEffort')&&source.includes('enabledReasoningEfforts'))
+  if(queries.length!==1)return
+  const {source,start}=queries[0]
+  const program=parse(source,{ecmaVersion:'latest',sourceType:'module'}) as Node
+  const field=(object:Node|undefined,key:string):Node|undefined=>{
+    const matches=object?.properties?.filter((item:Node)=>item.type==='Property'&&!item.computed&&item.key?.name===key)
+    return matches?.length===1?matches[0].value:undefined
+  }
+  const factories=nodes(program,node=>isFunction(node)&&node.params.length===2&&
+    field(node.params[0],'includeUltraReasoningEffort')?.type==='AssignmentPattern'&&field(node.params[1],'get')?.type==='Identifier')
+  if(factories.length!==1)return
+  const factory=factories[0]
+  const flag=field(factory.params[0],'includeUltraReasoningEffort')!
+  const getter=field(factory.params[1],'get')!.name
+  if(flag.left.type!=='Identifier'||booleanLiteral(flag.right)!==true)return
+  const results=nodes(factory.body,node=>node.type==='ReturnStatement'&&node.argument?.type==='ObjectExpression'&&
+    field(node.argument,'select')?.type==='CallExpression'&&isFunction(field(node.argument,'queryFn')))
+  if(results.length!==1)return
+  const query=results[0].argument
+  const requests=nodes(field(query,'queryFn')!,node=>node.type==='CallExpression'&&property(node.callee)==='sendRequest'&&literal(node.arguments[0])==='model/list')
+  if(requests.length!==1)return
+  const select=field(query,'select')!
+  const options=select.arguments[1]
+  if(select.callee.name!==getter||options?.type!=='ObjectExpression'||!['authMethod','additionalAvailableModels','enabledReasoningEfforts'].every(key=>field(options,key)))return
+  const include=field(options,'includeUltraReasoningEffort')
+  if(include?.type!=='LogicalExpression'||include.operator!=='&&'||include.left.name!==flag.left.name)return
+  const read=include.right
+  if(read.type!=='CallExpression'||read.callee.name!==getter||read.arguments.length!==2||literal(read.arguments[1])!=='1186680773')return
+  return {...rspackEdit(source,include,include.left.name),offset:start+include.start}
 }
 
 /** Remove only persistence checks for the Ultra reasoning effort in the

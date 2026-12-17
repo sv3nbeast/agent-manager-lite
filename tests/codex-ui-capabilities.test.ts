@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {applyCodexUiReplacements,codexUiAccessMapperImportPaths,codexUiRspackHasServiceTierConsumer,codexUiRspackLocaleReplacements,codexUiRspackModules,codexUiRspackServiceTierHookReplacements,codexUiRspackServiceTierMapperModule,codexUiRspackUltraCatalogueReplacements,codexUiRspackUltraGateReplacements,detectCodexUiCapabilities,type CodexUiFeature} from '../src/main/codexUiCapabilities'
 import {inspectCodexDesktopUi,inspectCodexSpeedMenu,prepareCodexSpeedMenu,type CodexSpeedMenuReader} from '../src/main/codexSpeedMenu'
 import {forkPlacementFixture,forkWrapper} from './fixtures/codex-fork-placement'
+import {codexUiRspackUltraSelection} from '../src/main/codexUiCapabilities'
 
 // A synthetic module models semantic roles without copying an upstream bundle.
 const source=[
@@ -76,6 +77,49 @@ test('semantic detection survives function names and accepts an unregistered 26.
   assert.deepEqual(result.features,['locale','speed','ultra']);assert.equal(Object.values(result.featureSupport!).every(f=>f.supported),true)
   const hook=prepareCodexSpeedMenu({inspection:result,directory:f.home,desktopDirectory:f.desktop,executable:f.options.executable,nonce:randomUUID()})!
   assert.ok(hook);assert.equal(readFileSync(hook.patchedBody!,'utf8'),patches(renamed).body)
+})
+
+test('a split renderer is used through preparation and invalidates stale launch proofs',t=>{
+  const f=fixture(t)
+  const applicationArchive=join(f.options.application,'Contents/Resources/app.asar')
+  const rendererArchive=join(f.options.application,'Contents/Resources/webview.asar')
+  const read=f.reader.archive
+  let revision=1
+  f.reader.exists=path=>path===rendererArchive
+  f.reader.identity=path=>path===rendererArchive?path+revision:path
+  f.reader.archive=(path,entry,limit)=>{
+    assert.equal(path,entry.startsWith('webview/')?rendererArchive:applicationArchive)
+    return read(path,entry,limit)
+  }
+  const inspection=f.inspect()
+  assert.deepEqual(inspection.features,['locale','speed','ultra'])
+  const prepare=()=>prepareCodexSpeedMenu({inspection,directory:f.home,desktopDirectory:f.desktop,executable:f.options.executable,nonce:randomUUID()})
+  assert.ok(prepare()?.patchedBody)
+  revision++
+  assert.equal(prepare(),undefined)
+  f.reader.identity=path=>{if(path===rendererArchive)throw new Error('invalid renderer');return path}
+  assert.equal(f.inspect().supported,false)
+})
+
+test('the model list selector keeps explicit Ultra exclusions and ignores other flag readers',()=>{
+  const query=`export const __webpack_modules__={picker(m,e,load){
+    const list=({includeUltraReasoningEffort:show=true},{get:read})=>{
+      return {queryFn:()=>client.sendRequest("model/list",{}),select:read(models,{
+        authMethod:auth,additionalAvailableModels:extra,enabledReasoningEfforts:levels,
+        includeUltraReasoningEffort:show&&read(flags.mode,"1186680773")
+      })}
+    }
+    const unrelated=()=>read(flags.mode,"1186680773")
+  }}`
+  const detect=(body:string)=>codexUiRspackUltraSelection(codexUiRspackModules(body))
+  const edit=detect(query)
+  assert.ok(edit)
+  assert.equal(applyCodexUiReplacements(query,[edit]),query.replace('show&&read(flags.mode,"1186680773")','show'))
+  for(const changed of [
+    query.replace('model/list','other/list'),query.replace('show=true','show=false'),
+    query.replace('show&&','unrelated&&'),query.replace('&&read','&&other'),
+    query.replace('1186680773','unknown'),query.replace('enabledReasoningEfforts','unrelated')
+  ])assert.equal(detect(changed),undefined)
 })
 
 test('fork readiness compatibility is independent of optional menu capabilities',t=>{
@@ -516,6 +560,11 @@ test('rspack entry discovery walks the chunk-load graph to the unique composer',
   assert.equal(result.supported,true,result.reason)
   assert.equal(result.assetURL,`app://-/assets/async/${composerId}.${composerHash}.js`)
   assert.ok(result.featureSupport!.locale.supported)
+  const templated='e=>`assets/async/${e}.${('+JSON.stringify(map)+')[e]}.js`'
+  entries.set('webview/assets/a.1.js',Buffer.from(`globalThis.u=${templated};r.e(${midId});`))
+  const updated=inspectCodexDesktopUi({application,executable,platform:'darwin',features:['locale']},reader)
+  assert.equal(updated.assetURL,result.assetURL)
+  assert.ok(updated.featureSupport!.locale.supported)
 })
 
 test('speed discovery patches every inlined service-tier copy via a cheap text-gated walk',t=>{

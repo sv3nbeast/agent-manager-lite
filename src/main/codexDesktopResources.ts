@@ -83,6 +83,13 @@ export function codexDesktopStartupImports(source:string):string[]{
       if(node.type==='Identifier'&&node.name===arg)return id
       if(node===tables[0])return table.get(id)!
       if(node.type==='BinaryExpression'&&node.operator==='+')return evaluate(node.left,id)+evaluate(node.right,id)
+      if(node.type==='TemplateLiteral'){
+        let filename=node.quasis[0].value.cooked
+        for(const [index,part] of node.expressions.entries()){
+          filename+=evaluate(part,id)+node.quasis[index+1].value.cooked
+        }
+        return filename
+      }
       throw new Error('dynamic desktop chunk filename')
     }
     for(const id of table.keys())add('./'+evaluate(expression,id))

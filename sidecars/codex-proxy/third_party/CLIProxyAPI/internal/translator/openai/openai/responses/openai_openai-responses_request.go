@@ -63,11 +63,14 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 		out, _ = sjson.SetBytes(out, "max_tokens", maxTokens.Int())
 	}
 
-	// Convert instructions to system message
-	if instructions := root.Get("instructions"); instructions.Exists() {
+	appendInstructions := func(text string) {
 		systemMessage := []byte(`{"role":"system","content":""}`)
-		systemMessage, _ = sjson.SetBytes(systemMessage, "content", instructions.String())
+		systemMessage, _ = sjson.SetBytes(systemMessage, "content", text)
 		appendMessage(systemMessage)
+	}
+	instructions := root.Get("instructions")
+	if instructions.Exists() {
+		appendInstructions(instructions.String())
 	}
 
 	// Convert input array to messages
@@ -169,7 +172,7 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 			appendRegularMessage(message)
 		}
 
-		for _, item := range inputItems {
+		for index, item := range inputItems {
 			itemType := item.Get("type").String()
 			if itemType == "" && item.Get("role").String() != "" {
 				itemType = "message"
@@ -183,6 +186,14 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 				// Handle regular message conversion
 				role := item.Get("role").String()
 				if role == "developer" {
+					// New Codex clients put the model instructions in input[0].
+					// Later developer messages can be context or tool hooks.
+					if index == 0 && !instructions.Exists() {
+						if text, ok := developerInstructionText(item.Get("content")); ok {
+							appendInstructions(text)
+							continue
+						}
+					}
 					role = "user"
 				}
 				mergeableAssistantIndex = -1
@@ -370,6 +381,24 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 	}
 
 	return out
+}
+
+func developerInstructionText(content gjson.Result) (string, bool) {
+	if content.Type == gjson.String {
+		return content.String(), true
+	}
+	if !content.IsArray() {
+		return "", false
+	}
+	var lines []string
+	for _, part := range content.Array() {
+		text := part.Get("text")
+		if part.Get("type").String() != "input_text" || text.Type != gjson.String {
+			return "", false
+		}
+		lines = append(lines, text.String())
+	}
+	return strings.Join(lines, "\n"), len(lines) > 0
 }
 
 func convertResponsesTextFormatToChatResponseFormat(textFormat gjson.Result) []byte {

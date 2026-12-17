@@ -14,6 +14,19 @@ import {builtInCatalog} from '../src/main/modelCatalog'
 import {TomlDocument} from '../src/main/tomlPatch'
 import type {ClientConfigChanges} from '../src/shared/clientConfig'
 
+// Recent CLI builds send model instructions as developer input. A marker in
+// the user prompt, a tool result or arbitrary request metadata must not count.
+function hasCatalogInstructions(body: {instructions?: unknown; input?: unknown}, marker: string): boolean {
+  if (typeof body.instructions === 'string' && body.instructions.includes(marker)) return true
+  if (!Array.isArray(body.input)) return false
+  return body.input.some(message => {
+    if (message?.type !== 'message' || !['developer', 'system'].includes(message.role)) return false
+    if (typeof message.content === 'string') return message.content.includes(marker)
+    return Array.isArray(message.content) && message.content.some((part: {type?: string; text?: unknown}) =>
+      part?.type === 'input_text' && typeof part.text === 'string' && part.text.includes(marker))
+  })
+}
+
 async function main() {
   const selected = process.env.CML_TEST_CODEX_BINARY
   assert.ok(selected && isAbsolute(selected) && existsSync(selected), 'Set CML_TEST_CODEX_BINARY to a native Codex CLI binary or supported npm entry')
@@ -21,7 +34,8 @@ async function main() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'cml-config-consumer-')))
   const client = join(root, 'client'), workspace = join(root, 'workspace')
   mkdirSync(client); mkdirSync(workspace)
-  const seen: Array<{path: string; authorization?: string; model: string; tier?: string; effort?: string; instructions?: string}> = []
+  const marker = 'CML_CONFIG_CATALOG_INSTRUCTION_MARKER'
+  const seen: Array<{path: string; authorization?: string; model: string; tier?: string; effort?: string; hasCatalogInstructions: boolean}> = []
   const children = new Set<ReturnType<typeof spawn>>()
   const server = createServer(async (req, res) => {
     try {
@@ -29,7 +43,8 @@ async function main() {
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString())
-      seen.push({path: req.url, authorization: req.headers.authorization, model: body.model, tier: body.service_tier, effort: body.reasoning?.effort, instructions: body.instructions})
+      seen.push({path: req.url, authorization: req.headers.authorization, model: body.model, tier: body.service_tier,
+        effort: body.reasoning?.effort, hasCatalogInstructions: hasCatalogInstructions(body, marker)})
       const item = {id: 'msg_config_fixture', type: 'message', role: 'assistant', status: 'completed', content: [{type: 'output_text', text: 'config-fixture-ok', annotations: []}]}
       const response = {id: 'resp_config_fixture', object: 'response', model: body.model, status: 'completed', output: [item], usage: {input_tokens: 1, output_tokens: 1, total_tokens: 2}}
       const events = [
@@ -86,7 +101,6 @@ async function main() {
     // A unique model and instruction marker prove the native consumer loads the
     // generated catalog, instead of silently using a built-in model fallback.
     const model = structuredClone(builtInCatalog.models.find(value => value.slug === 'gpt-5.5')!)
-    const marker = 'CML_CONFIG_CATALOG_INSTRUCTION_MARKER'
     Object.assign(model, {slug: 'cml-config-fixture', display_name: 'Config fixture', description: 'Config fixture', base_instructions: marker})
     delete model.model_messages
     const importedFile = join(root, 'fixture-catalog.json')
@@ -99,7 +113,7 @@ async function main() {
     const first = await run()
     assert.equal(first.path, '/first/v1/responses'); assert.equal(first.authorization, 'Bearer fixture-config-first')
     assert.equal(first.model, model.slug); assert.equal(first.tier, 'priority'); assert.equal(first.effort, 'high')
-    assert.ok(first.instructions?.includes(marker), 'Native consumer must use the generated catalog instructions')
+    assert.ok(first.hasCatalogInstructions, 'Native consumer must use the generated catalog instructions')
     console.log('PASS: Provider + imported catalog + restart -> native model/reasoning/instructions and Fast=priority')
 
     for (const tier of ['default', 'flex', 'auto'] as const) {

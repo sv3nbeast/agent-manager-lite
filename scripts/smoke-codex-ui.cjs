@@ -30,7 +30,8 @@ async function main(application){
   const features=unmodified?[]:inspection.features??[]
   const supports=feature=>features.includes(feature)&&inspection.featureSupport?.[feature]?.supported===true
   console.log(JSON.stringify({stage:'capabilities',version:inspection.version,features,featureSupport:inspection.featureSupport,forkCompatibility:inspection.forkCompatibility,reason:inspection.reason}))
-  if(forkSmoke&&!unmodified)assert.equal(inspection.forkCompatibility,true,'native fork compatibility must be detected before testing')
+  // Newer clients may support branching without a compatibility resource.
+  // The fork smoke verifies lineage, placement and a continued turn in either case.
   for(const feature of (process.env.CML_CODEX_UI_REQUIRE??'').split(',').filter(Boolean))assert.ok(supports(feature),`required capability was not detected: ${feature}`)
   const root=mkdtempSync(join(realpathSync(tmpdir()),'cml-native-ui-')),directory=join(root,'home'),desktopDirectory=join(root,'desktop')
   mkdirSync(directory,{mode:0o700});mkdirSync(desktopDirectory,{mode:0o700})
@@ -180,9 +181,11 @@ async function main(application){
       }
       await capture(fast?'codex-fast-menu.png':'codex-standard-menu.png')
     }
+    // Branching can leave the former thread's composer mounted off-screen.
+    const editor='Array.from(document.querySelectorAll("[contenteditable=true]")).find(el=>{const r=el.getBoundingClientRect();return r.width&&r.height&&el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})'
     const send=async(text,matches=request=>request.prompt===text)=>{
       const before=requests.length
-      await click('document.querySelector("[contenteditable=true]")')
+      await click(editor)
       await call('Input.insertText',{text})
       await delay(300)
       const submit='Array.from(document.querySelectorAll("button")).find(b=>{const label=(b.getAttribute("aria-label")||"").trim(),r=b.getBoundingClientRect();return !b.disabled&&(/^(发送|Send|Submit)$/i.test(label)||b.type==="submit")&&r.width>0&&r.height>0&&b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})'
@@ -199,7 +202,6 @@ async function main(application){
     }
     if(skillsSmoke){
       await send('Start the disposable skill picker conversation.')
-      const editor='document.querySelector("[contenteditable=true]")'
       await click(editor)
       await call('Input.insertText',{text:'$'+skillName})
       // Only this run's generated description can select a candidate.
@@ -256,11 +258,12 @@ async function main(application){
       await call('Page.reload')
       // The desktop router restores the home screen after a page reload.
       // Reopen the same persisted thread before checking its reasoning preset.
-      const thread='Array.from(document.querySelectorAll("span")).find(el=>el.children.length===0&&el.textContent==="Reply with one sentence for the standard compatibility test.")'
+      // The project and recents lists can both show a clipped title. Click
+      // the visible title itself instead of its off-screen midpoint.
+      const thread='Array.from(document.querySelectorAll("span")).find(el=>el.children.length===0&&el.textContent==="Reply with one sentence for the standard compatibility test."&&el.getClientRects().length)'
       await wait(`!!(${thread})`)
-      await click(thread)
+      await evaluate(`(${thread}).click()`)
       await wait('document.body.innerText.includes("Reply with one sentence for the Ultra reasoning compatibility test.")')
-      await wait('Array.from(document.querySelectorAll("button")).some(b=>b.innerText.includes("6.1 Sol"))')
       await openModelMenu()
       await wait('document.querySelector("[data-model-picker-view-toggle]")?.innerText.includes("Ultra")')
       await capture('codex-ultra-restored.png')

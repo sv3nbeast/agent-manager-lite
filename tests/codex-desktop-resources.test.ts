@@ -15,11 +15,19 @@ test('page protocol detection excludes only a proven isolated session handler',(
 })
 
 const bundled='loader.u=id=>"entry-"+id+"-"+({7:"first",9:"second"})[id]+".js";loader.f.require=id=>require("./"+loader.u(id));'
+const templated='loader.u=id=>`early-bootstrap-${id}-${({7:"first",9:"second"})[id]}.js`;loader.f.require=id=>require("./"+loader.u(id));'
 
 test('startup dependencies support both CommonJS and static bundled chunk maps',()=>{
   assert.deepEqual(codexDesktopStartupImports('require("electron");require("./startup-next.js");'),['./startup-next.js'])
   assert.deepEqual(codexDesktopStartupImports(bundled),['./entry-7-first.js','./entry-9-second.js'])
   assert.deepEqual(codexDesktopStartupImports(bundled.replaceAll('loader','renamed').replace('id=>','function(id){return ').replace(';loader.f','};loader.f').replace(';renamed.f','};renamed.f')),['./entry-7-first.js','./entry-9-second.js'])
+})
+
+test('template chunk names interpolate only the same static expressions as concatenation',()=>{
+  assert.deepEqual(codexDesktopStartupImports(templated),['./early-bootstrap-7-first.js','./early-bootstrap-9-second.js'])
+  assert.throws(()=>codexDesktopStartupImports(templated.replace('${id}','${getId()}')),/dynamic desktop chunk filename/)
+  assert.throws(()=>codexDesktopStartupImports(templated.replace('=>`','=>tag`')),/dynamic desktop chunk filename/)
+  assert.throws(()=>codexDesktopStartupImports(templated.replace('early-bootstrap','..\\x2foutside')),/unsupported desktop chunk path/)
 })
 
 test('chunk discovery refuses dynamic execution, traversal and ambiguous loaders',()=>{

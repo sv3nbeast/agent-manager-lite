@@ -8,7 +8,7 @@ import {dirname,join,isAbsolute,relative,sep} from 'node:path'
 import {parse as parseScript} from 'acorn'
 import {codexDesktopAppProtocolCount,codexDesktopStartupImports} from './codexDesktopResources'
 import {codexForkPlacementContract,codexForkPlacementReplacements} from './codexForkCompatibility'
-import {applyCodexUiReplacements,codexUiAccessMapperImportPaths,codexUiDynamicImports,codexUiFeatures,codexUiLocaleProviderSupported,codexUiRspackHasServiceTierConsumer,codexUiRspackLocaleReplacements,codexUiRspackMapperModule,codexUiRspackModules,codexUiRspackServiceTierHookReplacements,codexUiRspackServiceTierMapperModule,codexUiRspackUltraCatalogueReplacements,codexUiRspackUltraGateReplacements,codexUiStaticImports,detectCodexUiCapabilities,type CodexUiFeature,type CodexUiFeatureSupports,type CodexUiReplacement} from './codexUiCapabilities'
+import {applyCodexUiReplacements,codexUiAccessMapperImportPaths,codexUiDynamicImports,codexUiFeatures,codexUiLocaleProviderSupported,codexUiRspackHasServiceTierConsumer,codexUiRspackLocaleReplacements,codexUiRspackMapperModule,codexUiRspackModules,codexUiRspackServiceTierHookReplacements,codexUiRspackServiceTierMapperModule,codexUiRspackUltraCatalogueReplacements,codexUiRspackUltraGateReplacements,codexUiRspackUltraSelection,codexUiStaticImports,detectCodexUiCapabilities,type CodexUiFeature,type CodexUiFeatureSupports,type CodexUiReplacement} from './codexUiCapabilities'
 
 const rawFS:typeof nodeFS=process.versions.electron?createRequire(join(dirname(process.execPath),'cml-runtime.cjs'))('original-fs'):nodeFS
 export type CodexSpeedMenuEnhancements='speed'|'locale'|'speed-locale'
@@ -94,7 +94,7 @@ const assetUrl=(asset:string):string=>'app://-/'+asset.replace(/^webview\//,'')
 function rspackChunkHashes(entrySources:readonly string[]):Record<string,string> {
   const hashes:Record<string,string>={}
   for(const source of entrySources){
-    if(!source.includes('"assets/async/"'))continue
+    if(!source.includes('assets/async/'))continue
     let program:Node
     try{program=parseScript(source,{ecmaVersion:'latest',sourceType:'module'}) as unknown as Node}catch{continue}
     const stack:Node[]=[program]
@@ -104,7 +104,7 @@ function rspackChunkHashes(entrySources:readonly string[]):Record<string,string>
         for(const property of node.object.properties){
           if(property.type!=='Property'||property.value?.type!=='Literal'||typeof property.value.value!=='string')continue
           const key=property.key.type==='Literal'?String(property.key.value):property.key.name
-          if(typeof key==='string'&&/^\d+$/.test(key))hashes[key]=property.value.value
+          if(typeof key==='string'&&/^\d+$/.test(key)&&/^[\w-]+$/.test(property.value.value))hashes[key]=property.value.value
         }
       }
       for(const value of Object.values(node)){
@@ -129,10 +129,14 @@ function rspackChunkHashes(entrySources:readonly string[]):Record<string,string>
 // module rspack inlines into several chunks). Bodies are read one at a time and
 // discarded unless matched, so the caps bound cumulative reads, not memory.
 function walkRspackChunks(reader:CodexSpeedMenuReader,archive:string,entryScripts:readonly string[],predicate:(body:string)=>boolean,mode:'unique'|'all',maxDepth:number):{asset:string;source:string}[] {
-  // One parsed asar header for the whole walk (thousands of reads) when the
-  // reader offers it; otherwise per-entry archive reads (fixtures).
-  const indexed=reader.archiveIndex?.(archive)
-  const readEntry=(entry:string,limit:number)=>indexed?indexed(entry,limit):reader.archive(archive,entry,limit)
+  const walk=(read:ArchiveRead)=>walkChunkGraph(read,entryScripts,predicate,mode,maxDepth)
+  if(reader.withArchiveIndex)return reader.withArchiveIndex(archive,walk)
+  return walk((entry,limit)=>reader.archive(archive,entry,limit))
+}
+
+type ArchiveRead=(entry:string,limit:number)=>Buffer
+
+function walkChunkGraph(readEntry:ArchiveRead,entryScripts:readonly string[],predicate:(body:string)=>boolean,mode:'unique'|'all',maxDepth:number):{asset:string;source:string}[] {
   const entrySources=entryScripts.map(name=>readEntry('webview/assets/'+name,4*1024*1024).toString('utf8'))
   const hashes=rspackChunkHashes(entrySources)
   if(!Object.keys(hashes).length)return []
@@ -145,7 +149,7 @@ function walkRspackChunks(reader:CodexSpeedMenuReader,archive:string,entryScript
       if(visited.has(id))continue
       visited.add(id)
       const chunkHash=hashes[id];if(!chunkHash)continue
-      if(++reads>8192)throw new Error('rspack chunk graph entry limit')
+      if(++reads>16384)throw new Error('rspack chunk graph entry limit')
       const asset='webview/assets/async/'+id+'.'+chunkHash+'.js'
       let body:string
       try{body=readEntry(asset,32*1024*1024).toString('utf8')}catch{continue}
@@ -194,6 +198,7 @@ export interface CodexSpeedMenuInspectOptions {application:string;executable:str
 export interface CodexSpeedMenuReader {
   canonical(path:string):string
   identity(path:string):string
+  exists?(path:string):boolean
   file(path:string,limit:number):Buffer
   archive(path:string,entry:string,limit:number):Buffer
   fuseWires(path:string):Buffer[]
@@ -203,7 +208,7 @@ export interface CodexSpeedMenuReader {
    * graph walk reads thousands of chunks, so re-parsing the multi-MB header per
    * entry (what `archive` does) is O(n²); production supplies this. Fixtures may
    * omit it and the walk falls back to `archive`. */
-  archiveIndex?(path:string):(entry:string,limit:number)=>Buffer
+  withArchiveIndex?<T>(path:string,inspect:(read:ArchiveRead)=>T):T
 }
 export interface CodexSpeedMenuHook {script:string;manifest:string;statusLog:string;env:Record<string,string>;transport?:'preload'|'cdp';manifestSha256?:string;patchedBody?:string;features?:readonly CodexUiFeature[];resourceIdsByFeature?:Partial<Record<CodexUiFeature,string[]>>;requiredModeByFeature?:Partial<Record<CodexUiFeature,'all'|'any'>>}
 export interface CodexSpeedMenuPrepareOptions {
@@ -229,31 +234,7 @@ function boundedFile(path:string,limit:number):Buffer {
   }finally{rawFS.closeSync(fd)}
 }
 function packedFile(path:string,entry:string,limit:number):Buffer {
-  const fd=rawFS.openSync(path,rawFS.constants.O_RDONLY|rawFS.constants.O_NOFOLLOW|rawFS.constants.O_NONBLOCK)
-  const read=(offset:number,length:number)=>{
-    const result=Buffer.alloc(length);let count=0
-    while(count<length){const n=rawFS.readSync(fd,result,count,length-count,offset+count);if(!n)throw new Error('short archive read');count+=n}
-    return result
-  }
-  try{
-    const stat=rawFS.fstatSync(fd)
-    if(!stat.isFile()||stat.size<16)throw new Error('archive type')
-    const size=read(0,8)
-    if(size.readUInt32LE(0)!==4)throw new Error('archive size pickle')
-    const headerSize=size.readUInt32LE(4)
-    if(headerSize<8||headerSize>32*1024*1024||headerSize+8>stat.size)throw new Error('archive header limit')
-    const header=read(8,headerSize),jsonSize=header.readUInt32LE(4)
-    if(header.readUInt32LE(0)!==headerSize-4||jsonSize>headerSize-8)throw new Error('archive header pickle')
-    let item: any=JSON.parse(header.subarray(8,8+jsonSize).toString('utf8'))
-    for(const part of entry.split('/')){
-      if(!part||part==='.'||part==='..'||!item?.files||!Object.hasOwn(item.files,part))throw new Error('archive entry')
-      item=item.files[part]
-    }
-    if(item?.link||item?.unpacked||item?.files||!Number.isSafeInteger(item?.size)||item.size<0||item.size>limit||typeof item.offset!=='string'||!/^\d+$/.test(item.offset))throw new Error('archive entry type')
-    const offset=Number(item.offset)+8+headerSize
-    if(!Number.isSafeInteger(offset)||offset<8+headerSize||offset+item.size>stat.size)throw new Error('archive entry bounds')
-    return read(offset,item.size)
-  }finally{rawFS.closeSync(fd)}
+  return withPackedIndex(path,read=>read(entry,limit))
 }
 function scanFuseWires(path:string):Buffer[] {
   const fd=rawFS.openSync(path,rawFS.constants.O_RDONLY|rawFS.constants.O_NOFOLLOW|rawFS.constants.O_NONBLOCK)
@@ -283,25 +264,29 @@ function scanFuseWires(path:string):Buffer[] {
     return wires
   }finally{rawFS.closeSync(fd)}
 }
-// Parse the asar header once and keep the fd open, so each entry read is offset
-// arithmetic + one pread instead of re-parsing the multi-MB header. Used for the
-// chunk-graph walk, which reads thousands of entries. Same validation as
-// packedFile. The caller must stay within one synchronous pass (fd lifetime).
-function openPackedIndex(path:string):(entry:string,limit:number)=>Buffer {
+// Keep a single file descriptor for each synchronous walk, including when
+// the archive changes during an update or a graph limit aborts the walk.
+function withPackedIndex<T>(path:string,inspect:(read:ArchiveRead)=>T):T {
   const fd=rawFS.openSync(path,rawFS.constants.O_RDONLY|rawFS.constants.O_NOFOLLOW|rawFS.constants.O_NONBLOCK)
+  try{
+    return inspect(packedIndex(fd))
+  }finally{rawFS.closeSync(fd)}
+}
+
+function packedIndex(fd:number):ArchiveRead {
   const read=(offset:number,length:number)=>{
     const result=Buffer.alloc(length);let count=0
     while(count<length){const n=rawFS.readSync(fd,result,count,length-count,offset+count);if(!n)throw new Error('short archive read');count+=n}
     return result
   }
   const stat=rawFS.fstatSync(fd)
-  if(!stat.isFile()||stat.size<16){rawFS.closeSync(fd);throw new Error('archive type')}
+  if(!stat.isFile()||stat.size<16){throw new Error('archive type')}
   const size=read(0,8)
-  if(size.readUInt32LE(0)!==4){rawFS.closeSync(fd);throw new Error('archive size pickle')}
+  if(size.readUInt32LE(0)!==4){throw new Error('archive size pickle')}
   const headerSize=size.readUInt32LE(4)
-  if(headerSize<8||headerSize>32*1024*1024||headerSize+8>stat.size){rawFS.closeSync(fd);throw new Error('archive header limit')}
+  if(headerSize<8||headerSize>32*1024*1024||headerSize+8>stat.size){throw new Error('archive header limit')}
   const header=read(8,headerSize),jsonSize=header.readUInt32LE(4)
-  if(header.readUInt32LE(0)!==headerSize-4||jsonSize>headerSize-8){rawFS.closeSync(fd);throw new Error('archive header pickle')}
+  if(header.readUInt32LE(0)!==headerSize-4||jsonSize>headerSize-8){throw new Error('archive header pickle')}
   const root=JSON.parse(header.subarray(8,8+jsonSize).toString('utf8')) as any
   const base=8+headerSize
   return (entry:string,limit:number):Buffer=>{
@@ -318,10 +303,11 @@ function openPackedIndex(path:string):(entry:string,limit:number)=>Buffer {
 }
 const defaultReader:CodexSpeedMenuReader={
   canonical:path=>rawFS.realpathSync(path),
+  exists:path=>rawFS.lstatSync(path,{throwIfNoEntry:false})!==undefined,
   identity:path=>{const s=rawFS.lstatSync(path);if(!s.isFile()||s.isSymbolicLink())throw new Error('resource type');return JSON.stringify([path,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs])},
-  file:boundedFile,archive:packedFile,fuseWires:scanFuseWires,archiveIndex:openPackedIndex
+  file:boundedFile,archive:packedFile,fuseWires:scanFuseWires,withArchiveIndex:withPackedIndex
 }
-const checked=new WeakMap<CodexSpeedMenuInspection,{options:CodexSpeedMenuInspectOptions;reader:CodexSpeedMenuReader;profile:CodexReleaseProfile;features?:CodexUiFeature[]}>()
+const checked=new WeakMap<CodexSpeedMenuInspection,{options:CodexSpeedMenuInspectOptions;reader:CodexSpeedMenuReader;profile:CodexReleaseProfile;rendererArchive?:string;features?:CodexUiFeature[]}>()
 const inspectionCache=new Map<string,CodexSpeedMenuInspection>()
 
 function patch(source:string,profile:CodexReleaseProfile,enhancements:CodexSpeedMenuEnhancements):string {
@@ -433,11 +419,18 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
   if(!requested.length)return fail('未请求桌面适配功能')
   try{
     if(!isAbsolute(options.application)||!options.application.endsWith('.app')||reader.canonical(options.application)!==options.application||reader.canonical(options.executable)!==options.executable||dirname(options.executable)!==join(options.application,'Contents','MacOS'))return fail('客户端路径不符合隔离启动要求')
-    const archive=join(options.application,'Contents','Resources','app.asar'),framework=reader.canonical(join(options.application,'Contents','Frameworks','Codex Framework.framework','Codex Framework'))
+    const resources=join(options.application,'Contents','Resources')
+    const appArchive=join(resources,'app.asar')
+    // Match the desktop bootstrap's sibling archive selection. Keep the
+    // renderer identity in both the inspection cache and the launch proof.
+    const separateRenderer=join(resources,'webview.asar')
+    const archive=reader.exists?.(separateRenderer)?separateRenderer:appArchive
+    const framework=reader.canonical(join(options.application,'Contents','Frameworks','Codex Framework.framework','Codex Framework'))
     if(relative(options.application,framework).startsWith('..'+sep)||isAbsolute(relative(options.application,framework)))return fail('客户端框架路径不符合兼容要求')
-    parts.push(reader.identity(options.executable),reader.identity(archive),reader.identity(framework))
+    parts.push(reader.identity(options.executable),reader.identity(appArchive),reader.identity(framework))
+    if(archive!==appArchive)parts.push(reader.identity(archive))
     if(reader===defaultReader){cacheKey=hash(JSON.stringify(parts));const cached=inspectionCache.get(cacheKey);if(cached)return cached}
-    const pkgBody=reader.archive(archive,'package.json',128*1024),pkg=JSON.parse(pkgBody.toString('utf8'))
+    const pkgBody=reader.archive(appArchive,'package.json',128*1024),pkg=JSON.parse(pkgBody.toString('utf8'))
     parts.push(digest(pkgBody));version=typeof pkg.version==='string'&&pkg.version.length<100?pkg.version:undefined
     if(pkg.name!=='openai-codex-electron'||pkg.main!=='.vite/build/early-bootstrap.js')return fail('所选客户端未使用兼容的 Codex 桌面入口')
     // Package version is diagnostic only. Compatibility is decided from the
@@ -449,10 +442,10 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
     if(wires.length!==1||!wires[0].equals(expectedFuse))return fail('此 Codex 的启动兼容参数与已审计版本不匹配')
     const html=reader.archive(archive,'webview/index.html',1024*1024).toString('utf8')
     if(/<script\b[^>]*\bintegrity\s*=/i.test(html)||/strict-dynamic/i.test(html))return fail('Codex 页面完整性策略不兼容')
-    const early=reader.archive(archive,pkg.main,1024*1024).toString('utf8')
+    const early=reader.archive(appArchive,pkg.main,1024*1024).toString('utf8')
     const bootstrapNames=[...early.matchAll(/require\(["']\.\/(bootstrap-[\w-]+\.js)["']\)/g)].map(m=>m[1])
     if(bootstrapNames.length>1)return fail('Codex 桌面启动入口已变化')
-    const bootstrap=bootstrapNames.length?'.vite/build/'+bootstrapNames[0]:pkg.main,boot=bootstrap===pkg.main?early:reader.archive(archive,bootstrap,16*1024*1024).toString('utf8')
+    const bootstrap=bootstrapNames.length?'.vite/build/'+bootstrapNames[0]:pkg.main,boot=bootstrap===pkg.main?early:reader.archive(appArchive,bootstrap,16*1024*1024).toString('utf8')
     const startup=[{path:bootstrap,body:boot}],startupPaths=new Set([bootstrap])
     let startupBytes=Buffer.byteLength(boot)
     for(let i=0;i<startup.length;i++)for(const specifier of codexDesktopStartupImports(startup[i].body)){
@@ -460,7 +453,7 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
       if(startupPaths.has(path))continue
       if(startupPaths.size>=64)throw new Error('desktop startup graph limit')
       startupPaths.add(path)
-      const body=reader.archive(archive,path,16*1024*1024).toString('utf8')
+      const body=reader.archive(appArchive,path,16*1024*1024).toString('utf8')
       startupBytes+=Buffer.byteLength(body)
       if(startupBytes>32*1024*1024)throw new Error('desktop startup bytes limit')
       startup.push({path,body})
@@ -585,7 +578,14 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
           if(module.source.includes('includeUltraReasoningEffort')&&module.source.includes('hasModelSupportingUltraReasoningEffort'))try{catalogues.push({module,replacements:codexUiRspackUltraCatalogueReplacements(module.source)})}catch{/* Keep ambiguous catalogue roles unsupported. */}
           if(module.source.includes('536305374')&&module.source.includes('ultra'))try{gates.push(...offsetRspackReplacements(codexUiRspackUltraGateReplacements(module.source),module.start))}catch{/* Keep ambiguous persistence gates unchanged. */}
         }
-        if(catalogues.length===1&&gates.length>=3&&gates.length<=12){
+        // Recent builds pass the optional Ultra preference through model/list.
+        // Respect explicit opt-outs and keep the model's own list of efforts.
+        const selection=catalogues.length===1&&gates.length===1?codexUiRspackUltraSelection(composerModules):undefined
+        if(selection){
+          ultraResources=[rspackFeatureResource(reader,asset,source!,[selection,...gates])]
+          featureSupport.ultra={supported:true,reason:'Ultra 推理：已验证模型列表和偏好设置'}
+          parts.push('rspack-ultra-selection',asset,ultraResources[0].patchedSha256)
+        }else if(catalogues.length===1&&gates.length>=3&&gates.length<=12){
           const catalogue=catalogues[0],catalogueReplacements=offsetRspackReplacements(catalogue.replacements,catalogue.module.start)
           ultraResources=[rspackFeatureResource(reader,asset,source!,[...catalogueReplacements,...gates])]
           featureSupport.ultra={supported:true,reason:'Ultra 推理：已验证模型目录及 Ultra 持久化门禁'}
@@ -599,10 +599,20 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
     // and detect Fast there as an independent patch resource.
     let speedResources:CodexReleaseProfile['separateSpeedResources']
     if(requested.includes('speed')&&!featureSupport.speed.supported&&entryScriptsForGraph.length>1)try{
-      const candidates=walkRspackChunks(reader,archive,entryScriptsForGraph,body=>['serviceTierAccess','serviceTierSettings','availableOptions','personalAccessToken','amazonBedrock'].every(term=>body.includes(term)),'all',4)
+      // The consumer may be in a different chunk from the shared hook.
+      // Verify the import once, then include every reachable copy of that hook.
+      const isHook=(body:string)=>['serviceTierAccess','isPending','personalAccessToken','amazonBedrock'].every(term=>body.includes(term))
+      const isConsumer=(body:string)=>['serviceTierAccess','serviceTierSettings','availableOptions','setServiceTier'].every(term=>body.includes(term))
+      const candidates=walkRspackChunks(reader,archive,entryScriptsForGraph,body=>isHook(body)||isConsumer(body),'all',6)
+      const consumers=candidates.filter(chunk=>isConsumer(chunk.source))
+      const verifiedProviders=new Map<string,boolean>()
       const byMapper=new Map<string,{chunk:{asset:string;source:string};module:ReturnType<typeof codexUiRspackModules>[number]}[]>()
-      for(const chunk of candidates)for(const module of codexUiRspackModules(chunk.source)){
-        if(!codexUiRspackHasServiceTierConsumer(chunk.source,module.id))continue
+      for(const chunk of candidates.filter(chunk=>isHook(chunk.source)))for(const module of codexUiRspackModules(chunk.source)){
+        if(!isHook(module.source))continue
+        if(!verifiedProviders.has(module.id)){
+          verifiedProviders.set(module.id,consumers.some(consumer=>codexUiRspackHasServiceTierConsumer(consumer.source,module.id)))
+        }
+        if(!verifiedProviders.get(module.id))continue
         const mapperModule=codexUiRspackServiceTierMapperModule(module.source)
         if(!mapperModule)continue
         const list=byMapper.get(mapperModule)??[];list.push({chunk,module});byMapper.set(mapperModule,list)
@@ -610,7 +620,7 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
       const ranked=[...byMapper.entries()].sort((left,right)=>right[1].length-left[1].length)
       const [mapperModule,copies]=ranked.length&&(!ranked[1]||ranked[0][1].length>ranked[1][1].length)?ranked[0]:[]
       if(mapperModule&&copies?.length){
-        const mapperChunk=findRspackChunk(reader,archive,entryScriptsForGraph,body=>codexUiRspackModules(body).some(module=>module.id===mapperModule)&&['fast_mode','ultrafast_mode','supportsIndependentSpeedModes'].every(term=>body.includes(term)))
+        const mapperChunk=findRspackChunk(reader,archive,entryScriptsForGraph,body=>['fast_mode','ultrafast_mode','supportsIndependentSpeedModes'].every(term=>body.includes(term))&&codexUiRspackModules(body).some(module=>module.id===mapperModule))
         if(mapperChunk){
           const resources:Array<NonNullable<CodexReleaseProfile['separateSpeedResources']>[number]>=[]
           for(const copy of [...new Map(copies.map(value=>[value.chunk.asset,value])).values()]){
@@ -684,7 +694,7 @@ export function inspectCodexDesktopUi(options:CodexSpeedMenuInspectOptions,reade
     const patchedDigest=digest(patchSemantic(source!,replacements))
     profile.patched={speed:patchedDigest,locale:patchedDigest,'speed-locale':patchedDigest}
     const result:CodexSpeedMenuInspection=Object.freeze({supported:true,reason:features.length===requested.length?'所选功能已通过兼容检测':'部分功能可用，请查看各项兼容状态',fingerprint:hash(JSON.stringify(parts)),version,features,featureSupport,...(forkResources?{forkCompatibility:true}:{}),assetURL:profile.url,sourceSha256:sourceDigest,patchedSha256:patchedDigest,enhancements:options.enhancements??'speed-locale',transport:profile.injection})
-    checked.set(result,{options:{...options,features:requested},reader,profile,features})
+    checked.set(result,{options:{...options,features:requested},reader,profile,rendererArchive:archive,features})
     if(cacheKey){if(inspectionCache.size>=16)inspectionCache.delete(inspectionCache.keys().next().value!);inspectionCache.set(cacheKey,result)}
     return result
   }catch{return fail('无法验证 Codex 桌面兼容资源')}
@@ -802,7 +812,7 @@ export function prepareCodexSpeedMenu(options:CodexSpeedMenuPrepareOptions):Code
     const mainEnhancement:CodexSpeedMenuEnhancements=mainFeatures.includes('speed')&&mainFeatures.includes('locale')?'speed-locale':mainFeatures.includes('locale')?'locale':'speed'
     const mainReplacements=profile.replacements??replacementsFor(profileForPrepare,mainEnhancement)
     let mainSource=''
-    if(mainReplacements.length){mainSource=proof.reader.archive(join(proof.options.application,'Contents','Resources','app.asar'),profile.asset,32*1024*1024).toString('utf8');groups.push({id:profile.asset,url:profile.url,source:profile.source,sourceBody:mainSource,replacements:mainReplacements,patchedSha256:assetDigest(patchSemantic(mainSource,mainReplacements))})}
+    if(mainReplacements.length){mainSource=proof.reader.archive(proof.rendererArchive??join(proof.options.application,'Contents','Resources','app.asar'),profile.asset,32*1024*1024).toString('utf8');groups.push({id:profile.asset,url:profile.url,source:profile.source,sourceBody:mainSource,replacements:mainReplacements,patchedSha256:assetDigest(patchSemantic(mainSource,mainReplacements))})}
     if(activeFeatures.includes('locale')&&profile.separateLocaleResource){const resource=profile.separateLocaleResource;groups.push({id:resource.id,url:resource.url,source:resource.source,sourceBody:resource.sourceBody,replacements:resource.replacements,patchedSha256:resource.patchedSha256})}
     if(activeFeatures.includes('speed')&&profile.separateSpeedResources)for(const resource of profile.separateSpeedResources)groups.push({id:resource.id,url:resource.url,source:resource.source,sourceBody:resource.sourceBody,replacements:resource.replacements,patchedSha256:resource.patchedSha256})
     if(activeFeatures.includes('ultra')&&profile.separateUltraResources)for(const resource of profile.separateUltraResources)groups.push({id:resource.id,url:resource.url,source:resource.source,sourceBody:resource.sourceBody,replacements:resource.replacements,patchedSha256:resource.patchedSha256})

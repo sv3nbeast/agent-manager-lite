@@ -31,6 +31,34 @@ func TestCanonicalResponsesToolNameRecoversOnlyUniqueNamespace(t *testing.T) {
 	}
 }
 
+func TestChatCompletionsLeadingDeveloperInstructions(t *testing.T) {
+	raw := []byte(`{"input":[
+		{"type":"message","role":"developer","content":[{"type":"input_text","text":"model instructions"}]},
+		{"type":"message","role":"developer","content":"context"},
+		{"type":"message","role":"user","content":"question"},
+		{"type":"function_call","call_id":"call_x","name":"lookup","arguments":"{}"},
+		{"type":"message","role":"developer","content":"hook"},
+		{"type":"function_call_output","call_id":"call_x","output":"result"}
+	]}`)
+	out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("fixture", raw, true)
+	messages := gjson.GetBytes(out, "messages")
+	if messages.Get("#.role").Raw != `["system","user","user","assistant","tool","user"]` ||
+		messages.Get("0.content").String() != "model instructions" ||
+		messages.Get("1.content").String() != "context" ||
+		messages.Get("3.tool_calls.0.id").String() != "call_x" ||
+		messages.Get("4.tool_call_id").String() != "call_x" ||
+		messages.Get("5.content").String() != "hook" {
+		t.Fatalf("unexpected model instructions or tool history: %s", messages.Raw)
+	}
+
+	legacy := []byte(`{"instructions":"original","input":[{"type":"message","role":"developer","content":"context"}]}`)
+	out = ConvertOpenAIResponsesRequestToOpenAIChatCompletions("fixture", legacy, false)
+	messages = gjson.GetBytes(out, "messages")
+	if messages.Get("#.role").Raw != `["system","user"]` || messages.Get("0.content").String() != "original" || messages.Get("1.content").String() != "context" {
+		t.Fatalf("legacy instructions changed: %s", messages.Raw)
+	}
+}
+
 func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_MergeConsecutiveFunctionCalls(t *testing.T) {
 	raw := []byte(`{
 		"input": [

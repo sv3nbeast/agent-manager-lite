@@ -154,7 +154,7 @@ test('token observation time comes only from the selected matching token and nev
 
 test('fresh ensure and repeat login cannot downgrade a newer successful web subscription date', async t => {
   const store = vault(t), account = saveOAuthAccount(store, credentials())
-  const newerExpiry = Date.parse('2026-12-22T14:07:21+00:00'), checkedAt = Date.now()
+  const newerExpiry = expiryMs + 24 * 60 * 60_000, checkedAt = Date.now()
   store.transaction(state => {
     state.accounts[0].subscriptionActiveUntil = newerExpiry
     state.accounts[0].subscriptionSource = 'web'
@@ -173,7 +173,7 @@ test('fresh ensure and repeat login cannot downgrade a newer successful web subs
 
 test('refresh preserves a valid web date even when a genuinely newer ID Token carries a differing date', async t => {
   const store = vault(t), account = saveOAuthAccount(store, credentials())
-  const webExpiry = Date.parse('2026-12-22T14:07:21+00:00'), checkedAt = Date.now()
+  const webExpiry = expiryMs + 24 * 60 * 60_000, checkedAt = Date.now()
   store.transaction(state => {
     state.accounts[0].subscriptionActiveUntil = webExpiry
     delete state.accounts[0].subscriptionSource
@@ -193,7 +193,7 @@ test('refresh preserves a valid web date even when a genuinely newer ID Token ca
 })
 
 test('fresh ensure preserves an explicitly imported subscription date instead of applying an older token claim', async t => {
-  const store = vault(t), sourceDate = '2026-12-01T00:00:00Z'
+  const store = vault(t), sourceDate = new Date(expiryMs + 24 * 60 * 60_000).toISOString()
   const imported = parseAccountImport(JSON.stringify({ account_id: workspace, tokens: {
     id_token: credentials().idToken, access_token: credentials().accessToken
   }, subscription_active_until: sourceDate }))
