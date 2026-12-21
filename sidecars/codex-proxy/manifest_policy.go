@@ -1955,34 +1955,7 @@ func buildCodexClientModelsResponse(models []string, spec *apiKeySpec, windows m
 		return []string{"codex"}
 	}, false))
 	if data, ok := response["models"].([]map[string]any); ok {
-		// Only declared routes to a known GPT template inherit capabilities.
-		var catalog struct {
-			Models []map[string]any `json:"models"`
-		}
-		_ = json.Unmarshal(registry.GetCodexClientModelsJSON(), &catalog)
-		for _, model := range data {
-			slug, _ := model["slug"].(string)
-			_, upstream, status := resolveModelRouting(spec, slug)
-			if status != "matched" || !strings.HasPrefix(upstream, "gpt-") {
-				continue
-			}
-			for _, template := range catalog.Models {
-				if template["slug"] != upstream {
-					continue
-				}
-				for _, field := range []string{
-					"supported_reasoning_levels", "default_reasoning_level",
-					"service_tiers", "additional_speed_tiers",
-					"context_window", "max_context_window",
-					"auto_compact_token_limit",
-				} {
-					if value, exists := template[field]; exists {
-						model[field] = value
-					}
-				}
-				break
-			}
-		}
+		applyCodexCatalogCapabilities(data, spec, m, registry.GetCodexClientModelsJSON())
 		preferWebsockets := spec != nil && spec.ProviderGateway == nil && spec.ResponsesWebsockets
 		for _, model := range data {
 			model["prefer_websockets"] = preferWebsockets
@@ -2593,6 +2566,9 @@ func isCodexShellModelID(model string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(model))
 	if normalized == "" {
 		return false
+	}
+	if _, ok := codexModelProfiles[normalized]; ok {
+		return true
 	}
 	for _, shell := range codexShellModelIDs {
 		if normalized == shell {

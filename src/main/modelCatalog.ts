@@ -1,6 +1,7 @@
 // Adapted from Cockpit ee816002: codex_protocol.rs and
 // codex_account_model_catalog.rs. Source/attribution: THIRD_PARTY_NOTICES.md.
 import embedded from '../../sidecars/codex-proxy/third_party/CLIProxyAPI/internal/registry/models/codex_client_models.json'
+import clientProfiles from '../../sidecars/codex-proxy/codex_model_profiles.json'
 import { z } from 'zod'
 import { modelDefinitionsSchema, modelDefinitionSchema, type ModelDefinition, type ModelCapability } from '../shared/modelCatalog'
 
@@ -47,26 +48,38 @@ export function catalogMetadata(catalog: NativeCatalog) { return catalog._codex_
 function levels(model: NativeModel): Record<string, unknown>[] {
   return Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels.filter((level): level is Record<string,unknown> => !!level && typeof level === 'object' && typeof level.effort === 'string') : []
 }
-function builtin(modelId: string): { model: NativeModel; known: boolean } {
+// These profiles describe explicitly selected models only. They must never
+// expand account defaults or displace a provider's own catalog entry.
+const profiles = new Map(Object.entries(clientProfiles))
+function builtin(modelId: string): { model: NativeModel; known: boolean } | undefined {
   const id = modelId.toLowerCase()
   const match = builtInCatalog.models.find(model => model.slug.toLowerCase() === (id === reserveId ? 'gpt-5.6-luna' : id))
-  return { model: structuredClone(match ?? builtInCatalog.models.find(model => model.slug === 'gpt-5.5')!), known: !!match }
+  if (match) return { model: structuredClone(match), known: true }
+  const profile = profiles.get(id)
+  if (!profile) return
+  const basis = builtInCatalog.models.find(entry => entry.slug === profile.template)
+  if (!basis) return
+  const { display_name, context_window } = profile
+  return { model: { ...structuredClone(basis), slug: modelId, display_name, description: display_name,
+    context_window, auto_compact_token_limit: Math.floor(context_window * 0.9) }, known: false }
 }
 export function templateFor(modelId: string, base: NativeCatalog = builtInCatalog): { model: NativeModel; known: boolean } {
   const existing = base.models.find(model => model.slug.toLowerCase() === modelId.toLowerCase())
   if (existing) return {model:structuredClone(existing),known:true}
-  const template = builtin(modelId), model = template.model
-  if (!template.known) {
-    Object.assign(model, { context_window: 272000, max_context_window: 272000, auto_compact_token_limit: 244800, additional_speed_tiers: [], service_tiers: [] })
-    const parts = modelId.split('/')
-    if (parts.length === 2 && parts[0] && parts[1].startsWith('gpt-')) {
-      const routed = builtin(parts[1])
-      if (routed.known) for (const field of ['supported_reasoning_levels','default_reasoning_level','service_tiers','additional_speed_tiers','context_window','max_context_window','auto_compact_token_limit']) {
-        if (routed.model[field] !== undefined) model[field] = structuredClone(routed.model[field])
-      }
+  const template = builtin(modelId)
+  if (template) return template
+  const model = builtin('gpt-5.5')!.model
+  Object.assign(model, { context_window: 272000, max_context_window: 272000, auto_compact_token_limit: 244800, additional_speed_tiers: [], service_tiers: [] })
+  const parts = modelId.split('/')
+  if (parts.length === 2 && parts[0] && parts[1].startsWith('gpt-')) {
+    const routed = builtin(parts[1])
+    // A profiled model uses the same tool protocol with or without a route prefix.
+    if (routed && profiles.has(parts[1].toLowerCase())) return { model: { ...routed.model, slug: modelId }, known: false }
+    if (routed) for (const field of ['supported_reasoning_levels','default_reasoning_level','service_tiers','additional_speed_tiers','context_window','max_context_window','auto_compact_token_limit']) {
+      if (routed.model[field] !== undefined) model[field] = structuredClone(routed.model[field])
     }
   }
-  return { model, known: template.known }
+  return { model, known: false }
 }
 function compact(model: NativeModel): void {
   const window = model.context_window, threshold = model.auto_compact_token_limit

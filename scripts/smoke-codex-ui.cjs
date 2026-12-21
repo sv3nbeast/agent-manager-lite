@@ -21,7 +21,8 @@ async function main(application){
   const skillsSmoke=process.env.CML_CODEX_UI_SKILLS==='1'
   const unmodified=process.env.CML_CODEX_UI_UNMODIFIED==='1'
   const executable=codexDesktopExecutable(application)
-  const nativeApi=process.env.CML_CODEX_UI_NATIVE_API==='1',modelId=process.env.CML_CODEX_MODEL??'gpt-6.1-sol',modelLabel=modelId==='gpt-6.1-sol'?'6.1 Sol':modelId.split('/').at(-1)
+  const nativeApi=process.env.CML_CODEX_UI_NATIVE_API==='1',modelId=process.env.CML_CODEX_MODEL??'gpt-6.1-sol'
+  const modelLabel=modelId.split('/').at(-1).replace(/^gpt-([\d.]+)-([a-z])(\w*)$/i,(_,version,initial,rest)=>version+' '+initial.toUpperCase()+rest)
   const inspection=inspectCodexDesktopUi({application,executable,...nativeApi||forkSmoke?{features:['locale']}: {}})
   // Capabilities are intentionally discovered from the installed bundle. A
   // newer Codex may expose only a subset (or none) while still being a valid
@@ -79,10 +80,7 @@ async function main(application){
     const catalog=buildModelCatalog([{modelId,displayName:modelId,reasoningEfforts:null,contextWindow:null,autoCompactTokenLimit:null,supportsVision:null}],builtInCatalog,null,modelId)
     const model=catalog.models.find(entry=>entry.slug===modelId)
     assert.ok(model,'compatibility model must be present in the isolated catalog')
-    // The default fixture previously erased the bundled model's speed tiers,
-    // which made the current picker hide its speed control even though the UI
-    // capability patch had loaded. Preserve only the actual Fast entitlement.
-    model.service_tiers=structuredClone(builtInCatalog.models.find(entry=>entry.slug===modelId)?.service_tiers??[])
+    if(supports('speed'))assert.ok(model.service_tiers?.some(tier=>tier.id==='priority'),'the selected catalog model must support Fast')
     writeFileSync(join(directory,'catalog.json'),JSON.stringify(catalog))
     writeFileSync(join(directory,'.codex-global-state.json'),JSON.stringify({'electron-saved-workspace-roots':[root],'electron-active-workspace-roots':[root],'electron-persisted-atom-state':{'electron:onboarding-override':'app','electron:onboarding-projectless-completed':true}}))
     {

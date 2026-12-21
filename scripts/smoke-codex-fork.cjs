@@ -53,12 +53,26 @@ module.exports=async({evaluate,capture,click,wait,send,directory,root,diagnostic
       assert.equal(realpathSync(resolve(created.cwd,common)),realpathSync(join(root,'.git')))
     }
     await wait('document.body.innerText.includes("Compatibility check complete.")&&!/正在创建聊天|Creating chat/.test(document.body.innerText)')
-    if(mode==='worktree')await wait(`document.body.innerText.includes(${JSON.stringify(created.cwd)})&&!/正在创建聊天|Creating chat/.test(document.body.innerText)`)
+    // The summary pane can show only the Git state, without the absolute
+    // directory. Check the active fork's persisted turn context below.
     await delay(2000)
     const prompt=`Continue the ${mode} fork fixture. Reply with one sentence without tools.`
     await send(prompt)
-    const transcript=readFileSync(created.file,'utf8')
-    assert.ok(transcript.includes(prompt),'continued turn must be saved in the fork')
+    // Wait for complete JSONL records. A write may still be in progress.
+    const savedBy=Date.now()+10000
+    let turn
+    for(;;){
+      const rows=readFileSync(created.file,'utf8').split('\n').slice(0,-1).map(line=>JSON.parse(line))
+      const index=rows.findIndex(row=>row.type==='response_item'&&row.payload.role==='user'&&JSON.stringify(row.payload.content).includes(prompt))
+      if(index>=0){
+        turn=rows.slice(0,index).findLast(row=>row.type==='turn_context')
+        break
+      }
+      assert.ok(Date.now()<savedBy,'continued turn must be saved in the fork')
+      await delay(150)
+    }
+    assert.equal(turn?.payload.cwd,created.cwd,'continued turn must run in the selected directory')
+    assert.ok(!readFileSync(source.file,'utf8').includes(prompt),'continued turn must not be written to the parent')
     await capture(`codex-fork-${mode}-continued.png`)
     console.log(JSON.stringify({stage:'fork-verified',mode,sourceId:source.id,forkId:created.id,cwd:created.cwd,continued:true}))
     source=created

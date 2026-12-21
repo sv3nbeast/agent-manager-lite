@@ -91,37 +91,26 @@ const assetUrl=(asset:string):string=>'app://-/'+asset.replace(/^webview\//,'')
 // The runtime maps a chunk id to its hashed filename inside `__webpack_require__.u`
 // as `"assets/async/"+e+"."+({id:"hash",…})[e]+".js"`. Parse that single large
 // string→string object from the entry scripts; empty for a non-rspack page.
-function rspackChunkHashes(entrySources:readonly string[]):Record<string,string> {
-  const hashes:Record<string,string>={}
-  for(const source of entrySources){
-    if(!source.includes('assets/async/'))continue
-    let program:Node
-    try{program=parseScript(source,{ecmaVersion:'latest',sourceType:'module'}) as unknown as Node}catch{continue}
-    const stack:Node[]=[program]
-    while(stack.length){
-      const node=stack.pop()!
-      if(node.type==='MemberExpression'&&node.computed&&node.object?.type==='ObjectExpression'&&node.object.properties.length>1000){
-        for(const property of node.object.properties){
-          if(property.type!=='Property'||property.value?.type!=='Literal'||typeof property.value.value!=='string')continue
-          const key=property.key.type==='Literal'?String(property.key.value):property.key.name
-          if(typeof key==='string'&&/^\d+$/.test(key)&&/^[\w-]+$/.test(property.value.value))hashes[key]=property.value.value
-        }
-      }
-      for(const value of Object.values(node)){
-        if(value&&typeof value==='object'&&typeof (value as Node).type==='string')stack.push(value as Node)
-        else if(Array.isArray(value))for(const child of value)if(child&&typeof child.type==='string')stack.push(child)
+function collectRspackChunkHashes(source:string,hashes:Record<string,string>):void {
+  if(!source.includes('assets/async/'))return
+  let program:Node
+  try{program=parseScript(source,{ecmaVersion:'latest',sourceType:'module'}) as unknown as Node}catch{return}
+  const stack:Node[]=[program]
+  while(stack.length){
+    const node=stack.pop()!
+    if(node.type==='MemberExpression'&&node.computed&&node.object?.type==='ObjectExpression'&&node.object.properties.length>1000){
+      for(const property of node.object.properties){
+        if(property.type!=='Property'||property.value?.type!=='Literal'||typeof property.value.value!=='string')continue
+        const key=property.key.type==='Literal'?String(property.key.value):property.key.name
+        if(typeof key==='string'&&/^\d+$/.test(key)&&/^[\w-]+$/.test(property.value.value))hashes[key]=property.value.value
       }
     }
+    for(const value of Object.values(node)){
+      if(value&&typeof value==='object'&&typeof (value as Node).type==='string')stack.push(value as Node)
+      else if(Array.isArray(value))for(const child of value)if(child&&typeof child.type==='string')stack.push(child)
+    }
   }
-  return hashes
 }
-/**
- * rspack renderers (Codex 26.1029+) split the page into `.e(id)`-loaded chunks
- * instead of one `app-initial-*.js` composer. Walk the chunk-load graph from the
- * verified entry scripts, bounded in depth, count and bytes, and return the one
- * reachable chunk carrying the composer anchors. Ambiguity or absence yields
- * undefined so the caller can fail closed exactly like the single-file path.
- */
 // Walk the chunk-load graph breadth-first from the verified entry scripts,
 // bounded by depth/reads/bytes. mode 'unique' stops at the first depth with a
 // match and returns it only if that level is unambiguous (the composer). mode
@@ -137,12 +126,24 @@ function walkRspackChunks(reader:CodexSpeedMenuReader,archive:string,entryScript
 type ArchiveRead=(entry:string,limit:number)=>Buffer
 
 function walkChunkGraph(readEntry:ArchiveRead,entryScripts:readonly string[],predicate:(body:string)=>boolean,mode:'unique'|'all',maxDepth:number):{asset:string;source:string}[] {
-  const entrySources=entryScripts.map(name=>readEntry('webview/assets/'+name,4*1024*1024).toString('utf8'))
-  const hashes=rspackChunkHashes(entrySources)
-  if(!Object.keys(hashes).length)return []
-  let frontier=new Set<string>();for(const source of entrySources)for(const id of rspackChunkRefs(source))frontier.add(id)
   const visited=new Set<string>(),matches:{asset:string;source:string}[]=[]
   let depth=0,reads=0,bytes=0
+  const inspect=(asset:string,source:string)=>{
+    bytes+=Buffer.byteLength(source);if(bytes>512*1024*1024)throw new Error('rspack chunk graph byte limit')
+    if(predicate(source))matches.push({asset,source})
+  }
+  // Shared modules can move between an HTML entry and a lazy chunk. Treat
+  // distinct entry URLs as one complete BFS level, including ambiguity checks.
+  const hashes:Record<string,string>={}
+  let frontier=new Set<string>()
+  for(const name of new Set(entryScripts)){
+    if(++reads>16384)throw new Error('rspack chunk graph entry limit')
+    const asset='webview/assets/'+name,source=readEntry(asset,4*1024*1024).toString('utf8')
+    inspect(asset,source)
+    collectRspackChunkHashes(source,hashes)
+    for(const id of rspackChunkRefs(source))frontier.add(id)
+  }
+  if(!Object.keys(hashes).length)return []
   while(frontier.size&&depth<maxDepth&&(mode==='all'||!matches.length)){
     const next=new Set<string>()
     for(const id of frontier){
@@ -153,8 +154,7 @@ function walkChunkGraph(readEntry:ArchiveRead,entryScripts:readonly string[],pre
       const asset='webview/assets/async/'+id+'.'+chunkHash+'.js'
       let body:string
       try{body=readEntry(asset,32*1024*1024).toString('utf8')}catch{continue}
-      bytes+=Buffer.byteLength(body);if(bytes>512*1024*1024)throw new Error('rspack chunk graph byte limit')
-      if(predicate(body))matches.push({asset,source:body})
+      inspect(asset,body)
       for(const child of rspackChunkRefs(body))if(!visited.has(child))next.add(child)
     }
     depth++

@@ -1,0 +1,6 @@
+{
+  "gpt-6.3-astra": { "template": "gpt-6.1-sol", "display_name": "GPT-6.3 Astra", "context_window": 272000 },
+  "gpt-6.2-sol": { "template": "gpt-6.1-sol", "display_name": "GPT-6.2 Sol", "context_window": 500000 },
+  "gpt-6.2-astra": { "template": "gpt-6.1-sol", "display_name": "GPT-6.2 Astra", "context_window": 272000 },
+  "gpt-6.1-terra": { "template": "gpt-6.1-sol", "display_name": "GPT-6.1 Terra", "context_window": 500000 }
+}

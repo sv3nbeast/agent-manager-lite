@@ -7,7 +7,7 @@ import {join,resolve} from 'node:path'
 import {Store} from '../src/main/store'
 import {ClientConfigs} from '../src/main/clientConfig'
 import {TomlDocument} from '../src/main/tomlPatch'
-import {builtInCatalog,buildModelCatalog,defaultModelDefinitions,summarizeCatalog,catalogMetadata,parseNativeCatalog} from '../src/main/modelCatalog'
+import {builtInCatalog,buildModelCatalog,defaultModelDefinitions,summarizeCatalog,catalogMetadata,parseNativeCatalog,templateFor} from '../src/main/modelCatalog'
 import {modelDefinitionSchema} from '../src/shared/modelCatalog'
 
 function fixture(t:{after(fn:()=>void):void}) {
@@ -56,6 +56,33 @@ test('generated catalogs preserve native capabilities and pass the independent G
   assert.deepEqual(unknown.service_tiers,[])
   assert.equal(unknown.max_context_window,272000)
   assert.deepEqual(JSON.parse(validate(custom)),{valid:true})
+})
+
+test('new client profiles preserve Fast and Ultra for selected models without advertising new account defaults',()=>{
+  const windows={'gpt-6.3-astra':272000,'gpt-6.2-astra':272000,'gpt-6.2-sol':500000,'gpt-6.1-terra':500000}
+  const defs=Object.keys(windows).map(modelId=>modelDefinitionSchema.parse({modelId,displayName:modelId}))
+  const catalog=buildModelCatalog(defs,builtInCatalog,null,null)
+  for(const [id,window] of Object.entries(windows)){
+    const model=catalog.models.find(model=>model.slug===id)!
+    assert.equal(model.context_window,window)
+    assert.equal(model.auto_compact_token_limit,window*0.9)
+    assert.ok((model.service_tiers as {id:string}[]).some(tier=>tier.id==='priority'))
+    assert.ok((model.supported_reasoning_levels as {effort:string}[]).some(level=>level.effort==='ultra'))
+    const routed=templateFor('provider/'+id).model
+    assert.equal(routed.context_window,window)
+    for(const entry of [model,routed]){
+      assert.equal(entry.use_responses_lite,true)
+      assert.equal(entry.tool_mode,'code_mode_only')
+      assert.equal(entry.multi_agent_reasoning_effort,'xhigh')
+    }
+    assert.ok(!defaultModelDefinitions().some(entry=>entry.modelId===id))
+    assert.deepEqual(templateFor(id+'-unrecognized').model.service_tiers,[])
+  }
+  const explicit={...catalog.models[0],service_tiers:[],context_window:123456}
+  const custom=templateFor(explicit.slug,{models:[explicit]}).model
+  assert.equal(custom.context_window,123456)
+  assert.deepEqual(custom.service_tiers,[])
+  assert.equal(templateFor('gpt-6.1-sol').model.context_window,272000)
 })
 
 test('overrides can return to the original template without losing custom protocol fields',()=>{

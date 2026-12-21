@@ -439,11 +439,19 @@ test('Rspack module exports keep locale, Ultra catalogue and gates scoped to exa
   assert.equal(codexUiRspackUltraGateReplacements(gate.source).length,1)
 })
 
-test('Rspack shared service-tier hook admits only verified local API identities and preserves W6 entitlements',()=>{
+// Keep Fast out of the composer so detection must follow the module graph.
+const composerWithoutSpeed=source.split('\n').filter(line=>!/^(async )?function (menu|speedControls|confirm|accountMethod)\b/.test(line)).join('\n')
+function serviceTierModules(){
   const hook=`var a=n("mapper"),s=n("account");n.d(t,{},{U:function(e){let u=(0,s.tn)("local"),p=e?.hostId??"local",g=(0,s.tn)(p),m=g?.authMethod==="chatgpt"||g?.authMethod==="personalAccessToken"||g?.authMethod==="amazonBedrock",{data:f,isPending:b}=(0,r.query)({authMethod:g?.authMethod??null,hostId:p}),x=!!g?.isLoading||m&&b,n=m&&!x&&null!=f?(0,a.W6)(f):null;return {serviceTierAccess:n,isLoading:x}}})`
   const mapperChunk=`export const __webpack_modules__={mapper(e,t,n){n.d(t,{},{W6:function(e){let r=e.requirements?.featureRequirements,f=r?.fast_mode!==!1;return {fast:f,ultrafast:"supportsIndependentSpeedModes"in e&&e.supportsIndependentSpeedModes===!0?r?.ultrafast_mode!==!1:f&&r?.ultrafast_mode!==!1}}})}}`
+  const consumer=`export const __webpack_modules__={consumer(e,t,n){let m=n("provider");function C(){let {serviceTierAccess:a}=m.U({hostId:"local"});return {serviceTierSettings:{availableOptions:[]},setServiceTier(){},serviceTierAccess:a}}}}`
+  return {hook,mapperChunk,consumer}
+}
+
+test('Rspack shared service-tier hook admits only verified local API identities and preserves W6 entitlements',()=>{
+  const {hook,mapperChunk,consumer}=serviceTierModules()
   assert.equal(codexUiRspackServiceTierMapperModule(hook),'mapper')
-  assert.ok(codexUiRspackHasServiceTierConsumer(`export const __webpack_modules__={consumer(e,t,n){let m=n("provider");function C(){let {serviceTierAccess:a}=m.U({hostId:"local"});return {serviceTierSettings:{availableOptions:[]},setServiceTier(){},serviceTierAccess:a}}}}`, 'provider'))
+  assert.ok(codexUiRspackHasServiceTierConsumer(consumer,'provider'))
   const replacements=codexUiRspackServiceTierHookReplacements(hook,{mapper:mapperChunk})
   assert.equal(replacements.length,4)
   const patched=applyCodexUiReplacements(hook,replacements)
@@ -454,6 +462,34 @@ test('Rspack shared service-tier hook admits only verified local API identities 
     `export const __webpack_modules__={mapper(e,t,n){n.d(t,{},{W6:function(e){return {fast:!0,ultrafast:!0}}})}}`,
     `export const __webpack_modules__={mapper(e,t,n){n.d(t,{},{W6:function(e){let r=e.requirements?.featureRequirements,f=r?.fast_mode!==!1;return {fast:f,ultrafast:f}}})}}`
   ])assert.throws(()=>codexUiRspackServiceTierHookReplacements(hook,{mapper}),/entitlement contract/)
+})
+
+// Rspack can promote a shared module to an HTML entry without moving its
+// consumers. A repeated reference to one script is still a single resource.
+for(const {name,extraScripts,expectedHooks} of [
+  {name:'uses an entry mapper from an async hook',extraScripts:[],expectedHooks:['async/101.fixture.js']},
+  {name:'deduplicates repeated mapper URLs',extraScripts:['mapper.js'],expectedHooks:['async/101.fixture.js']},
+  {name:'covers entry and async hook copies',extraScripts:['hook.js'],expectedHooks:['async/101.fixture.js','hook.js']},
+  {name:'rejects ambiguous entry mappers',extraScripts:['other.js'],expectedHooks:[]}
+])test('Rspack Fast discovery '+name,t=>{
+  const f=fixture(t),{hook,mapperChunk,consumer}=serviceTierModules()
+  const scripts=['runtime.js','mapper.js',...extraScripts]
+  const hashes=Object.fromEntries(Array.from({length:1100},(_,i)=>[String(i),'fixture']))
+  const provider=`export const __webpack_modules__={provider(e,t,n){${hook}}}`
+  f.entries.set('webview/index.html',Buffer.from(scripts.map(file=>`<script src="./assets/${file}"></script>`).join('')))
+  const add=(file:string,body:string)=>f.entries.set('webview/assets/'+file,Buffer.from(body))
+  add('runtime.js',`r.u=id=>"assets/async/"+id+"."+(${JSON.stringify(hashes)})[id]+".js";r.e(100);r.e(101);r.e(102)`)
+  add('mapper.js',mapperChunk)
+  add('other.js',mapperChunk)
+  add('hook.js',provider)
+  add('async/100.fixture.js',composerWithoutSpeed)
+  add('async/101.fixture.js',provider)
+  add('async/102.fixture.js',consumer)
+  const inspection=f.inspect(['locale','speed'])
+  assert.deepEqual(inspection.features,expectedHooks.length?['locale','speed']:['locale'])
+  const prepared=prepareCodexSpeedMenu({inspection,directory:f.home,desktopDirectory:f.desktop,executable:f.options.executable,nonce:randomUUID()})
+  assert.ok(prepared)
+  assert.deepEqual([...(prepared.resourceIdsByFeature?.speed??[])].sort(),expectedHooks.map(file=>'webview/assets/'+file))
 })
 
 test('ambiguous access roles disable Fast without leaving partial edits',t=>{
@@ -585,17 +621,13 @@ test('speed discovery patches every inlined service-tier copy via a cheap text-g
   // like the real inlined duplicates. speedControls is the named UI consumer.
   const uiModule=(ns:string)=>`{ipV4(e,t,a){var ${ns}=a("mapMod");function menu(e){let r=e?.hostId??\`local\`,i=readIdentity(r),allowed=i?.authMethod===\`chatgpt\`||i?.authMethod===\`personalAccessToken\`;const key={authMethod:i?.authMethod,hostId:r};let {data:c,isPending:l}=readQuery(key),loading=!!i?.isLoading||allowed&&l,access=allowed&&!loading&&c!=null?(0,${ns}.W6)(c):null;return {serviceTierAccess:access,isLoading:loading,key}}function speedControls(thread){const {data:x,isPending:S}=readQuery({}),{serviceTierAccess:E}=menu({hostId:\`local\`});const loading=thread==null&&S;return {serviceTierAccess:E,serviceTierSettings:{isLoading:loading,availableOptions:[\`standard\`,\`fast\`]},setServiceTier:()=>{}}}a.d(t,{U:()=>menu})}}`
   const uiChunkBody=(ns:string)=>`r.e(${mapChunkId});export const __webpack_modules__=${uiModule(ns)}`
-  // The real composer carries only locale + ultra; the service-tier UI moved out
-  // to its own chunk. Strip the speed functions so speed must be found by the
-  // multi-chunk discovery rather than inline in the composer.
-  const composerSource=source.split('\n').filter(line=>!/^(async )?function (menu|speedControls|confirm|accountMethod)\b/.test(line)).join('\n')
   const mapperBody='export const __webpack_modules__={mapMod(e,t,n){function W(e){let t=e.requirements?.featureRequirements,r=t?.fast_mode!==!1;return{fast:r,ultrafast:("supportsIndependentSpeedModes"in e&&!0===e.supportsIndependentSpeedModes||r)&&t?.ultrafast_mode!==!1}}n.d(t,{W6:()=>W})}}'
   const entries=new Map<string,Buffer>([
     ['package.json',Buffer.from(JSON.stringify({name:'openai-codex-electron',version:'26.1029.61003',main:'.vite/build/early-bootstrap.js'}))],
     ['webview/index.html',Buffer.from('<meta content="script-src &#39;self&#39;"><script type="module" src="/assets/a.1.js"></script><script type="module" src="/assets/b.2.js"></script>')],
     ['webview/assets/a.1.js',Buffer.from(`globalThis.u=${u};r.e(${composerId});${uiModChunks.map(([id])=>`r.e(${id})`).join(';')};r.e(${incidentalId});`)],
     ['webview/assets/b.2.js',Buffer.from('export const x=1')],
-    [`webview/assets/async/${composerId}.${composerHash}.js`,Buffer.from(composerSource)],
+    [`webview/assets/async/${composerId}.${composerHash}.js`,Buffer.from(composerWithoutSpeed)],
     [`webview/assets/async/${mapChunkId}.${mapChunkHash}.js`,Buffer.from(mapperBody)],
     // An incidental chunk that mentions the control terms but has no resolvable
     // service-tier UI module — it must be excluded from the patched set.
