@@ -466,9 +466,10 @@ test('Rspack shared service-tier hook admits only verified local API identities 
 
 // Rspack can promote a shared module to an HTML entry without moving its
 // consumers. A repeated reference to one script is still a single resource.
-for(const {name,extraScripts,expectedHooks} of [
+for(const {name,extraScripts,expectedHooks,lazyHashTable} of [
   {name:'uses an entry mapper from an async hook',extraScripts:[],expectedHooks:['async/101.fixture.js']},
   {name:'deduplicates repeated mapper URLs',extraScripts:['mapper.js'],expectedHooks:['async/101.fixture.js']},
+  {name:'reads a lazy Rspack chunk table without mistaking CSS hashes for modules',extraScripts:[],expectedHooks:['async/101.fixture.js'],lazyHashTable:true},
   {name:'covers entry and async hook copies',extraScripts:['hook.js'],expectedHooks:['async/101.fixture.js','hook.js']},
   {name:'rejects ambiguous entry mappers',extraScripts:['other.js'],expectedHooks:[]}
 ])test('Rspack Fast discovery '+name,t=>{
@@ -478,7 +479,9 @@ for(const {name,extraScripts,expectedHooks} of [
   const provider=`export const __webpack_modules__={provider(e,t,n){${hook}}}`
   f.entries.set('webview/index.html',Buffer.from(scripts.map(file=>`<script src="./assets/${file}"></script>`).join('')))
   const add=(file:string,body:string)=>f.entries.set('webview/assets/'+file,Buffer.from(body))
-  add('runtime.js',`r.u=id=>"assets/async/"+id+"."+(${JSON.stringify(hashes)})[id]+".js";r.e(100);r.e(101);r.e(102)`)
+  const table=lazyHashTable?`(__codex_chunks_7??=${JSON.stringify(hashes)})`:`(${JSON.stringify(hashes)})`
+  const cssHashes=Object.fromEntries(Array.from({length:1100},(_,i)=>[String(i),'cssfixture']))
+  add('runtime.js',`r.miniCssF=id=>"assets/async/"+id+"."+${JSON.stringify(cssHashes)}[id]+".css";r.u=id=>"assets/async/"+id+"."+${table}[id]+".js";r.e(100);r.e(101);r.e(102)`)
   add('mapper.js',mapperChunk)
   add('other.js',mapperChunk)
   add('hook.js',provider)

@@ -82,6 +82,13 @@ const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex
 // as a cheap prefilter to pick a single reachable chunk; capability detection
 // then runs on that chunk and remains the authority for any actual edit.
 type Node={type:string;start:number;end:number;[key:string]:any}
+function rspackChunkHashObject(expression:Node|undefined):Node|undefined {
+  if(expression?.type==='ObjectExpression')return expression
+  // New Rspack runtimes memoize the chunk table as
+  // (__codex_chunks_N ??= { id: "hash", ... })[chunkId].
+  if((expression?.type==='AssignmentExpression'||expression?.type==='LogicalExpression')&&expression.right?.type)return rspackChunkHashObject(expression.right)
+  return
+}
 const composerAnchors=['locale_source','enable_i18n','systemLocale','ideLocale','Failed to load locale messages','includeUltraReasoningEffort','hasModelSupportingUltraReasoningEffort','supportedReasoningEfforts.filter']
 const rspackChunkRefs=(source:string):string[]=>{const ids=new Set<string>();for(const match of source.matchAll(/\.e\((\d{1,9})\)/g))ids.add(match[1]);return [...ids]}
 // The app:// URL the renderer requests mirrors the archive path under webview/.
@@ -98,11 +105,22 @@ function collectRspackChunkHashes(source:string,hashes:Record<string,string>):vo
   const stack:Node[]=[program]
   while(stack.length){
     const node=stack.pop()!
-    if(node.type==='MemberExpression'&&node.computed&&node.object?.type==='ObjectExpression'&&node.object.properties.length>1000){
-      for(const property of node.object.properties){
-        if(property.type!=='Property'||property.value?.type!=='Literal'||typeof property.value.value!=='string')continue
-        const key=property.key.type==='Literal'?String(property.key.value):property.key.name
-        if(typeof key==='string'&&/^\d+$/.test(key)&&/^[\w-]+$/.test(property.value.value))hashes[key]=property.value.value
+    if(node.type==='AssignmentExpression'&&node.left?.type==='MemberExpression'&&(node.left.property?.name==='u'||node.left.property?.value==='u')&&['ArrowFunctionExpression','FunctionExpression'].includes(node.right?.type)){
+      const runtime:Node[]=[node.right.body]
+      while(runtime.length){
+        const current=runtime.pop()!
+        const table=current.type==='MemberExpression'&&current.computed?rspackChunkHashObject(current.object):undefined
+        if(table&&table.properties.length>1000){
+          for(const property of table.properties){
+            if(property.type!=='Property'||property.value?.type!=='Literal'||typeof property.value.value!=='string')continue
+            const key=property.key.type==='Literal'?String(property.key.value):property.key.name
+            if(typeof key==='string'&&/^\d+$/.test(key)&&/^[\w-]+$/.test(property.value.value))hashes[key]=property.value.value
+          }
+        }
+        for(const value of Object.values(current)){
+          if(value&&typeof value==='object'&&typeof (value as Node).type==='string')runtime.push(value as Node)
+          else if(Array.isArray(value))for(const child of value)if(child&&typeof child.type==='string')runtime.push(child)
+        }
       }
     }
     for(const value of Object.values(node)){
